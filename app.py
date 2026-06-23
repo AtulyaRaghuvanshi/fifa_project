@@ -1,5 +1,5 @@
 """
-app.py  –  FIFA 23 Data Assistant
+app.py  –  FIFA Data Assistant
 Streamlit entry point. UI only – no data logic lives here.
 
 Run with:
@@ -78,7 +78,7 @@ if "history" not in st.session_state:
 
 # ── Main area ─────────────────────────────────────────────────────────────────
 
-st.markdown("## ⚽ FIFA 23 Data Assistant")
+st.markdown("## ⚽ FIFA Data Assistant")
 st.markdown("Ask me anything about players or teams.")
 
 # Input — handle sidebar button presses via pending_question
