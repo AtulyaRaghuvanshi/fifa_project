@@ -1,29 +1,29 @@
 """
 intent_parser.py
-Rule-based NLP: maps a user's free-text question to a structured intent dict.
 
-Supported intents:
-  top_n          – top N players by a stat
-  young_players  – best players under a given age
-  compare        – compare two named players
-  filter_stat    – filter by position + a numeric stat threshold
-  team_ranking   – best clubs by average rating
-  value_analysis – best value / highest potential players
-  search_player  – look up a single player
-  unknown        – could not determine intent
+Lightweight NLP for mapping a free-text question to a structured intent dict.
+It combines keyword rules, regex extraction, and fuzzy player-name matching.
 """
 
+import difflib
 import re
+import unicodedata
 
-# ── helpers ────────────────────────────────────────────────────────────────────
 
 POSITION_KEYWORDS = {
     "striker": ["ST", "CF"],
+    "strikers": ["ST", "CF"],
     "forward": ["ST", "CF", "LW", "RW"],
+    "forwards": ["ST", "CF", "LW", "RW"],
     "winger": ["LW", "RW", "LM", "RM"],
+    "wingers": ["LW", "RW", "LM", "RM"],
     "midfielder": ["CM", "CAM", "CDM", "LM", "RM"],
+    "midfielders": ["CM", "CAM", "CDM", "LM", "RM"],
     "defender": ["CB", "LB", "RB", "LWB", "RWB"],
+    "defenders": ["CB", "LB", "RB", "LWB", "RWB"],
     "goalkeeper": ["GK"],
+    "goalkeepers": ["GK"],
+    "keeper": ["GK"],
     "gk": ["GK"],
     "cb": ["CB"],
     "lb": ["LB"],
@@ -41,8 +41,10 @@ STAT_KEYWORDS = {
     "pace": "pace",
     "speed": "pace",
     "fast": "pace",
+    "quick": "pace",
     "shooting": "shooting",
     "shot": "shooting",
+    "finishing": "shooting",
     "passing": "passing",
     "pass": "passing",
     "dribbling": "dribbling",
@@ -55,187 +57,262 @@ STAT_KEYWORDS = {
     "strength": "physic",
     "overall": "overall",
     "rating": "overall",
+    "rated": "overall",
     "potential": "potential",
     "value": "value_eur",
+    "price": "value_eur",
     "wage": "wage_eur",
     "salary": "wage_eur",
 }
 
+STOPWORDS = {
+    "give", "me", "all", "the", "information", "info", "about", "tell",
+    "more", "on", "show", "find", "who", "is", "player", "players",
+    "profile", "details", "detail", "please",
+    "compare", "versus", "vs", "difference", "better",
+    "can", "you", "answer", "paragraph", "something", "anything",
+}
+
+
+def _normalize(text: str) -> str:
+    text = unicodedata.normalize("NFKD", str(text))
+    text = "".join(ch for ch in text if not unicodedata.combining(ch))
+    return re.sub(r"[^a-z0-9]+", " ", text.lower()).strip()
+
 
 def _extract_number(text: str, default: int = 10) -> int:
-    """Pull first integer from text, e.g. 'top 5 players' → 5."""
     match = re.search(r"\b(\d+)\b", text)
     return int(match.group(1)) if match else default
 
 
 def _extract_position(text: str):
-    """Return list of FIFA position codes mentioned in text, or None."""
-    text_lower = text.lower()
+    q = _normalize(text)
     for keyword, codes in POSITION_KEYWORDS.items():
-        if keyword in text_lower:
+        if re.search(rf"\b{re.escape(keyword)}\b", q):
             return codes
     return None
 
 
 def _extract_stat(text: str):
-    """Return the column name for a stat mentioned in text, or None."""
-    text_lower = text.lower()
+    q = _normalize(text)
     for keyword, col in STAT_KEYWORDS.items():
-        if keyword in text_lower:
+        if re.search(rf"\b{re.escape(keyword)}\b", q):
             return col
     return None
 
 
 def _extract_threshold(text: str):
-    """
-    Find a numeric threshold from phrases like 'above 85', 'over 90',
-    'greater than 80', 'at least 75'.
-    Returns (operator, value) or (None, None).
-    """
+    q = _normalize(text)
     patterns = [
-        (r"(?:above|over|greater than|more than|higher than|>)\s*(\d+)", ">="),
-        (r"(?:below|under|less than|lower than|<)\s*(\d+)", "<="),
-        (r"(?:at least)\s*(\d+)", ">="),
-        (r"(?:at most)\s*(\d+)", "<="),
+        (r"(?:above|over|greater than|more than|higher than)\s*(\d+)", ">="),
+        (r"(?:below|under|less than|lower than)\s*(\d+)", "<="),
+        (r"(?:at least|minimum|min)\s*(\d+)", ">="),
+        (r"(?:at most|maximum|max)\s*(\d+)", "<="),
     ]
     for pattern, op in patterns:
-        m = re.search(pattern, text.lower())
-        if m:
-            return op, int(m.group(1))
+        match = re.search(pattern, q)
+        if match:
+            return op, int(match.group(1))
     return None, None
 
 
-def _extract_player_names(text: str, known_names):
-    """
-    Find up to two player names in the text by matching against known short names.
-    Tries exact match first, then checks if any word in the query is a
-    substantial part of a known name (handles 'Messi' matching 'L. Messi').
-    """
-    text_lower = text.lower()
-    found = []
+def _candidate_name_phrases(text: str):
+    q = _normalize(text)
+    chunks = re.split(r"\b(?:and|vs|versus|with|between|against)\b", q)
+    candidates = []
 
-    # Pass 1: exact substring match (e.g. "L. Messi" literally in text)
-    for name in known_names:
-        if name.lower() in text_lower and name not in found:
+    for chunk in chunks:
+        words = [word for word in chunk.split() if word not in STOPWORDS]
+        if words:
+            candidates.append(" ".join(words))
+            candidates.extend(words)
+
+    return [candidate for candidate in candidates if len(candidate) >= 3]
+
+
+def _content_words(text: str):
+    return [word for word in _normalize(text).split() if word not in STOPWORDS]
+
+
+def _rank_close_matches(candidate: str, choices):
+    ranked = []
+    for order, choice in enumerate(choices):
+        score = difflib.SequenceMatcher(None, candidate, choice).ratio()
+        if candidate[:3] and candidate[:3] == choice[:3]:
+            score += 0.12
+        if candidate[:1] == choice[:1]:
+            score += 0.04
+        if score >= 0.70:
+            ranked.append((score, -order, choice))
+
+    if not ranked:
+        return []
+
+    ranked.sort(reverse=True)
+    best_score = ranked[0][0]
+    close = [item for item in ranked if item[0] >= best_score - 0.12]
+    close.sort(key=lambda item: item[1], reverse=True)
+    return [choice for _, _, choice in close]
+
+
+def _extract_player_names(text: str, known_names, allow_fuzzy: bool = True):
+    """Find up to two player short names, allowing initials and misspellings."""
+    found = []
+    normalized_text = _normalize(text)
+    name_pairs = [(_normalize(name), name) for name in known_names]
+    normalized_names = {norm: name for norm, name in name_pairs}
+
+    for norm, name in name_pairs:
+        if norm and re.search(rf"\b{re.escape(norm)}\b", normalized_text):
             found.append(name)
         if len(found) == 2:
             return found
 
-    # Pass 2: word-level partial match (e.g. "Messi" matches "L. Messi")
-    words = re.findall(r"[a-záéíóúàèìòùâêîôûäëïöü']+", text_lower)
-    for name in known_names:
+    words = {word for word in normalized_text.split() if word not in STOPWORDS}
+    for norm, name in name_pairs:
         if name in found:
             continue
-        name_parts = re.findall(r"[a-záéíóúàèìòùâêîôûäëïöü']+", name.lower())
-        # Match if any word in query matches the surname part (longest part)
-        surname = max(name_parts, key=len) if name_parts else ""
-        if surname and len(surname) >= 4 and surname in words:
+        parts = [part for part in norm.split() if len(part) >= 3]
+        surname = parts[-1] if parts else ""
+        if surname and surname in words:
             found.append(name)
         if len(found) == 2:
-            break
+            return found
+
+    if not allow_fuzzy:
+        return found
+
+    surname_names = {}
+    surname_choices = []
+    for norm, name in name_pairs:
+        parts = [part for part in norm.split() if len(part) >= 3]
+        if parts and parts[-1] not in surname_names:
+            surname_names.setdefault(parts[-1], name)
+            surname_choices.append(parts[-1])
+
+    for candidate in _candidate_name_phrases(text):
+        matches = _rank_close_matches(candidate, surname_choices)
+        for match in matches[:1]:
+            name = surname_names[match]
+            if name not in found:
+                found.append(name)
+            if len(found) == 2:
+                return found
+
+    for candidate in _candidate_name_phrases(text):
+        matches = difflib.get_close_matches(
+            candidate,
+            normalized_names.keys(),
+            n=3,
+            cutoff=0.72,
+        )
+        for match in matches[:1]:
+            name = normalized_names[match]
+            if name not in found:
+                found.append(name)
+            if len(found) == 2:
+                return found
+
     return found
 
 
-# ── public API ─────────────────────────────────────────────────────────────────
-
-def parse_intent(question: str, known_names=None) -> dict:
-    """
-    Convert a free-text question into a structured intent dict.
-
-    Returns a dict with at minimum:
-      { "intent": <str>, ...extra params... }
-    """
+def parse_intent(question: str, known_names=None, context=None) -> dict:
     q = question.strip()
-    q_lower = q.lower()
+    q_lower = _normalize(q)
+    known_names = known_names or []
+    context = context or {}
 
-    # ── 1. COMPARE two players ──────────────────────────────────────────────
+    paragraph_triggers = ["paragraph", "in paragraph", "answer in a paragraph"]
+    if any(trigger in q_lower for trigger in paragraph_triggers) and context.get("last_player"):
+        return {
+            "intent": "search_player",
+            "query": context["last_player"],
+            "format": "paragraph",
+            "raw": q,
+        }
+
     compare_triggers = ["compare", "vs", "versus", "difference between", "better"]
-    if any(t in q_lower for t in compare_triggers):
-        names = _extract_player_names(q, known_names or []) if known_names else []
+    if any(trigger in q_lower for trigger in compare_triggers):
         return {
             "intent": "compare",
-            "names": names,
+            "names": _extract_player_names(q, known_names, allow_fuzzy=True),
             "raw": q,
         }
 
-    # ── 2. TEAM ranking  (must come before young_players to avoid
-    #       'highest average rating' matching 'age' trigger) ────────────────
     team_triggers = ["team", "club", "squad", "best club", "highest average", "top team"]
-    if any(t in q_lower for t in team_triggers):
-        n = _extract_number(q, default=10)
-        return {
-            "intent": "team_ranking",
-            "n": n,
-            "raw": q,
-        }
+    if any(trigger in q_lower for trigger in team_triggers):
+        return {"intent": "team_ranking", "n": _extract_number(q), "raw": q}
 
-    # ── 3. YOUNG players ────────────────────────────────────────────────────
-    young_triggers = ["young", "under 2", "age ", "prospect", "wonderkid"]
-    if any(t in q_lower for t in young_triggers):
+    young_triggers = ["young", "under 2", "age", "prospect", "wonderkid", "wonderkids"]
+    if any(trigger in q_lower for trigger in young_triggers):
         age_match = re.search(r"(?:under|below|less than|age)\s*(\d+)", q_lower)
         max_age = int(age_match.group(1)) if age_match else 23
-        n = _extract_number(q, default=10)
         return {
             "intent": "young_players",
             "max_age": max_age,
-            "n": n,
+            "n": _extract_number(q),
             "raw": q,
         }
 
-    # ── 4. VALUE / potential analysis ───────────────────────────────────────
     value_triggers = [
         "value", "bargain", "cheap", "undervalued", "best deal",
         "potential", "highest potential", "growth", "best value",
     ]
-    if any(t in q_lower for t in value_triggers):
-        n = _extract_number(q, default=10)
-        return {
-            "intent": "value_analysis",
-            "n": n,
-            "raw": q,
-        }
+    if any(trigger in q_lower for trigger in value_triggers):
+        return {"intent": "value_analysis", "n": _extract_number(q), "raw": q}
 
-    # ── 5. FILTER by position + stat threshold ───────────────────────────────
     positions = _extract_position(q)
     stat = _extract_stat(q)
     op, threshold = _extract_threshold(q)
     if positions or (stat and threshold):
-        n = _extract_number(q, default=10)
         return {
             "intent": "filter_stat",
             "positions": positions,
             "stat": stat or "overall",
             "operator": op or ">=",
             "threshold": threshold or 0,
-            "n": n,
+            "n": _extract_number(q),
             "raw": q,
         }
 
-    # ── 6. TOP N ranking ────────────────────────────────────────────────────
-    top_triggers = ["top", "best", "highest", "greatest", "rank"]
-    if any(t in q_lower for t in top_triggers):
-        n = _extract_number(q, default=10)
-        stat = _extract_stat(q) or "overall"
-        positions = _extract_position(q)
+    bottom_triggers = ["bottom", "worst", "lowest", "least rated", "lowest rated"]
+    top_triggers = ["top", "best", "highest", "greatest", "rank", "ranking"]
+    if any(trigger in q_lower for trigger in top_triggers + bottom_triggers):
+        ascending = any(trigger in q_lower for trigger in bottom_triggers)
         return {
             "intent": "top_n",
-            "n": n,
-            "stat": stat,
-            "positions": positions,
+            "n": _extract_number(q),
+            "stat": _extract_stat(q) or "overall",
+            "positions": _extract_position(q),
+            "ascending": ascending,
             "raw": q,
         }
 
-    # ── 7. SEARCH single player ─────────────────────────────────────────────
-    search_triggers = ["show me", "find", "who is", "info on", "tell me about", "details"]
-    if any(t in q_lower for t in search_triggers):
+    search_triggers = [
+        "show me", "find", "who is", "info on", "tell me about",
+        "tell me more about", "details", "information", "all the information",
+        "profile", "more about", "something about",
+    ]
+    has_search_trigger = any(trigger in q_lower for trigger in search_triggers)
+    content_words = _content_words(q)
+    allow_bare_name = len(content_words) <= 3
+    names = _extract_player_names(
+        q,
+        known_names,
+        allow_fuzzy=has_search_trigger or allow_bare_name,
+    )
+    if names and not has_search_trigger and not allow_bare_name:
+        names = []
+    if names or has_search_trigger:
+        wants_profile = any(
+            trigger in q_lower
+            for trigger in ["more", "information", "info", "profile", "details", "something"]
+        )
         return {
             "intent": "search_player",
-            "query": q,
+            "query": names[0] if names else q,
+            "format": "profile" if wants_profile else "table",
             "raw": q,
         }
 
-    # ── 8. Fallback ─────────────────────────────────────────────────────────
-    return {
-        "intent": "unknown",
-        "raw": q,
-    }
+    return {"intent": "unknown", "raw": q}

@@ -31,7 +31,7 @@ pip install -r requirements.txt
 ### 2. Download the dataset
 
 1. Go to: https://www.kaggle.com/datasets/stefanoleone992/fifa-23-complete-player-dataset
-2. Download `male_players.csv` (the main file, ~40 MB)
+2. Download `male_players.csv` (the main file)
 3. Place it at:
 
 ```
@@ -45,6 +45,18 @@ fifa_assistant/
 ```bash
 streamlit run app.py
 ```
+
+### Optional: create a smaller local dataset
+
+The original CSV is very large. The app only uses a small set of columns, so you
+can create a generated `data/players_slim.csv` file:
+
+```bash
+python make_slim_dataset.py
+```
+
+After this, `streamlit run app.py` will automatically use `players_slim.csv`
+instead of the full `players.csv`.
 
 ---
 

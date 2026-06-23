@@ -6,6 +6,10 @@ a result dict:  { "type": <str>, "data": <DataFrame|dict>, "message": <str> }
 Result types:  "table" | "comparison" | "summary" | "error"
 """
 
+import difflib
+import re
+import unicodedata
+
 import pandas as pd
 
 # Columns shown in most result tables
@@ -17,6 +21,12 @@ DEFAULT_DISPLAY_COLS = [
 ]
 
 SKILL_COLS = ["pace", "shooting", "passing", "dribbling", "defending", "physic"]
+
+
+def _normalize(text: str) -> str:
+    text = unicodedata.normalize("NFKD", str(text))
+    text = "".join(ch for ch in text if not unicodedata.combining(ch))
+    return re.sub(r"[^a-z0-9]+", " ", str(text).lower()).strip()
 
 
 def _available(df: pd.DataFrame, cols: list) -> list:
@@ -35,6 +45,169 @@ def _fmt_eur(val):
         return f"€{val:.0f}"
     except (TypeError, ValueError):
         return "N/A"
+
+
+def _fmt_int(val):
+    try:
+        if pd.isna(val):
+            return "N/A"
+        return str(int(float(val)))
+    except (TypeError, ValueError):
+        return "N/A"
+
+
+def _clean_player_query(query: str) -> str:
+    cleaned = _normalize(query)
+    prefixes = [
+        "give me all the information you have about",
+        "tell me more about",
+        "tell me about",
+        "show me",
+        "find",
+        "who is",
+        "info on",
+        "information about",
+        "details about",
+        "details",
+        "search",
+        "look up",
+        "profile of",
+        "profile",
+    ]
+    for prefix in prefixes:
+        if cleaned.startswith(prefix):
+            cleaned = cleaned[len(prefix):].strip()
+    return cleaned
+
+
+def _best_player_matches(df: pd.DataFrame, query: str, limit: int = 5) -> pd.DataFrame:
+    cleaned = _clean_player_query(query)
+    if not cleaned:
+        return df.head(0)
+
+    work = df.copy()
+    work["_short_norm"] = work["short_name"].map(_normalize)
+    if "long_name" in work.columns:
+        work["_long_norm"] = work["long_name"].map(_normalize)
+    else:
+        work["_long_norm"] = ""
+
+    exact = work[(work["_short_norm"] == cleaned) | (work["_long_norm"] == cleaned)]
+    if not exact.empty:
+        return exact.head(limit).drop(columns=["_short_norm", "_long_norm"])
+
+    contains = work[
+        work["_short_norm"].str.contains(cleaned, na=False, regex=False)
+        | work["_long_norm"].str.contains(cleaned, na=False, regex=False)
+    ]
+    if not contains.empty:
+        return contains.nlargest(min(limit, len(contains)), "overall").drop(
+            columns=["_short_norm", "_long_norm"]
+        )
+
+    surnames = work["_short_norm"].str.split().str[-1].fillna("")
+    surname_contains = work[surnames == cleaned]
+    if not surname_contains.empty:
+        return surname_contains.nlargest(min(limit, len(surname_contains)), "overall").drop(
+            columns=["_short_norm", "_long_norm"]
+        )
+
+    scored_surnames = []
+    for surname in surnames[surnames.str.len() >= 3].unique().tolist():
+        score = difflib.SequenceMatcher(None, cleaned, surname).ratio()
+        if cleaned[:3] and cleaned[:3] == surname[:3]:
+            score += 0.12
+        if cleaned[:1] == surname[:1]:
+            score += 0.04
+        if score >= 0.70:
+            top_overall = work.loc[surnames == surname, "overall"].max()
+            scored_surnames.append((score, top_overall, surname))
+    if scored_surnames:
+        scored_surnames.sort(reverse=True)
+        best_score = scored_surnames[0][0]
+        close = [item for item in scored_surnames if item[0] >= best_score - 0.12]
+        close.sort(key=lambda item: item[1], reverse=True)
+        matched = work[surnames == close[0][2]]
+        return matched.nlargest(min(limit, len(matched)), "overall").drop(
+            columns=["_short_norm", "_long_norm"]
+        )
+
+    choices = pd.concat([work["_short_norm"], work["_long_norm"]]).dropna().unique().tolist()
+    fuzzy = difflib.get_close_matches(cleaned, choices, n=limit, cutoff=0.65)
+    if fuzzy:
+        matched = work[work["_short_norm"].isin(fuzzy) | work["_long_norm"].isin(fuzzy)]
+        return matched.nlargest(min(limit, len(matched)), "overall").drop(
+            columns=["_short_norm", "_long_norm"]
+        )
+
+    token_matches = []
+    for token in cleaned.split():
+        if len(token) < 3:
+            continue
+        token_matches.extend(difflib.get_close_matches(token, choices, n=limit, cutoff=0.78))
+    if token_matches:
+        matched = work[
+            work["_short_norm"].isin(token_matches) | work["_long_norm"].isin(token_matches)
+        ]
+        return matched.nlargest(min(limit, len(matched)), "overall").drop(
+            columns=["_short_norm", "_long_norm"]
+        )
+
+    return df.head(0)
+
+
+def _format_compare_value(attr: str, value) -> str:
+    if attr in ["value_eur", "wage_eur"]:
+        return _fmt_eur(value)
+    if pd.isna(value):
+        return "N/A"
+    if attr in ["age", "overall", "potential"]:
+        return _fmt_int(value)
+    if attr in SKILL_COLS:
+        try:
+            return f"{float(value):.0f}"
+        except (TypeError, ValueError):
+            return "N/A"
+    return str(value)
+
+
+def _player_profile(row: pd.Series) -> str:
+    name = row.get("short_name", "Unknown")
+    long_name = row.get("long_name", name)
+    growth = row.get("potential_growth")
+    growth_text = f"+{_fmt_int(growth)}" if pd.notna(growth) and growth > 0 else _fmt_int(growth)
+
+    lines = [
+        f"### {name}",
+        f"- **Full name:** {long_name}",
+        f"- **Age:** {_fmt_int(row.get('age'))}",
+        f"- **Nation:** {row.get('nationality_name', 'N/A')}",
+        f"- **Club:** {row.get('club_name', 'N/A')}",
+        f"- **League:** {row.get('league_name', 'N/A')}",
+        f"- **Positions:** {row.get('player_positions', 'N/A')}",
+        f"- **Overall / Potential:** {_fmt_int(row.get('overall'))} / {_fmt_int(row.get('potential'))}",
+        f"- **Potential growth:** {growth_text}",
+        f"- **Value:** {_fmt_eur(row.get('value_eur'))}",
+        f"- **Wage:** {_fmt_eur(row.get('wage_eur'))}",
+        f"- **Release clause:** {_fmt_eur(row.get('release_clause_eur'))}",
+    ]
+
+    skills = []
+    labels = {
+        "pace": "Pace",
+        "shooting": "Shooting",
+        "passing": "Passing",
+        "dribbling": "Dribbling",
+        "defending": "Defending",
+        "physic": "Physical",
+    }
+    for col in SKILL_COLS:
+        if col in row.index and pd.notna(row.get(col)):
+            skills.append(f"{labels[col]} {_fmt_int(row.get(col))}")
+    if skills:
+        lines.append(f"- **Key attributes:** {', '.join(skills)}")
+
+    return "\n".join(lines)
 
 
 def _display_df(df: pd.DataFrame) -> pd.DataFrame:
@@ -141,11 +314,7 @@ def compare_players(df: pd.DataFrame, names: list) -> dict:
     rows = []
     not_found = []
     for name in names[:2]:
-        match = df[df["short_name"].str.lower() == name.lower()]
-        if match.empty:
-            # Try partial match
-            match = df[df["short_name"].str.lower().str.contains(
-                name.lower(), na=False)]
+        match = _best_player_matches(df, name, limit=1)
         if match.empty:
             not_found.append(name)
         else:
@@ -175,11 +344,8 @@ def compare_players(df: pd.DataFrame, names: list) -> dict:
 
     cmp_rows = []
     for attr in attrs:
-        v1 = p1.get(attr, "N/A")
-        v2 = p2.get(attr, "N/A")
-        if attr in ["value_eur", "wage_eur"]:
-            v1 = _fmt_eur(v1)
-            v2 = _fmt_eur(v2)
+        v1 = _format_compare_value(attr, p1.get(attr, "N/A"))
+        v2 = _format_compare_value(attr, p2.get(attr, "N/A"))
         # highlight winner for numeric skills
         winner = None
         try:
@@ -193,7 +359,7 @@ def compare_players(df: pd.DataFrame, names: list) -> dict:
             "Attribute": labels.get(attr, attr),
             p1["short_name"]: v1,
             p2["short_name"]: v2,
-            "Better": winner or "—",
+            "Better": winner or "-",
         })
 
     return {
@@ -330,38 +496,30 @@ def value_analysis(df: pd.DataFrame, n: int = 10) -> dict:
 
 # ── 7. Search single player ───────────────────────────────────────────────────
 
-def search_player(df: pd.DataFrame, query: str) -> dict:
-    """Find a player by name (exact then partial match)."""
-    # strip common prefixes
-    for prefix in ["show me", "find", "who is", "info on", "tell me about",
-                   "details", "search", "look up"]:
-        query = query.lower().replace(prefix, "").strip()
+def search_player(df: pd.DataFrame, query: str, output_format: str = "table") -> dict:
+    """Find a player by name using exact, partial, and fuzzy matching."""
+    matches = _best_player_matches(df, query, limit=5)
 
-    exact = df[df["short_name"].str.lower() == query.lower()]
-    if not exact.empty:
+    if not matches.empty and output_format == "profile":
+        player = matches.iloc[0]
+        message = _player_profile(player)
+        if _normalize(query) not in [_normalize(player.get("short_name")), _normalize(player.get("long_name"))]:
+            message = f"Matched your question to **{player['short_name']}**.\n\n{message}"
         return {
-            "type": "table",
-            "data": _display_df(exact.head(1)),
-            "message": f"Player profile: **{exact.iloc[0]['short_name']}**",
+            "type": "profile",
+            "message": message,
+            "data": _display_df(matches.head(1)),
         }
 
-    partial = df[df["short_name"].str.lower().str.contains(query.lower(), na=False)]
-    if not partial.empty:
+    if not matches.empty:
+        first = matches.iloc[0]
+        exactish = _normalize(query) in [_normalize(first.get("short_name")), _normalize(first.get("long_name"))]
+        label = f"Player profile: **{first['short_name']}**" if exactish else f"Best player matches for '{query}'"
         return {
             "type": "table",
-            "data": _display_df(partial.head(5)),
-            "message": f"Players matching '{query}'",
+            "data": _display_df(matches),
+            "message": label,
         }
-
-    # Also try long_name if column exists
-    if "long_name" in df.columns:
-        partial2 = df[df["long_name"].str.lower().str.contains(query.lower(), na=False)]
-        if not partial2.empty:
-            return {
-                "type": "table",
-                "data": _display_df(partial2.head(5)),
-                "message": f"Players matching '{query}'",
-            }
 
     return {
         "type": "error",
@@ -410,7 +568,11 @@ def run_query(df: pd.DataFrame, intent: dict) -> dict:
         return value_analysis(df, n=intent.get("n", 10))
 
     if kind == "search_player":
-        return search_player(df, query=intent.get("query", ""))
+        return search_player(
+            df,
+            query=intent.get("query", ""),
+            output_format=intent.get("format", "table"),
+        )
 
     return {
         "type": "error",

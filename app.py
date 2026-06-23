@@ -38,20 +38,25 @@ except Exception as e:
     st.error(f"Unexpected error loading data: {e}")
     st.stop()
 
-# Pre-compute known player names for the compare intent parser
-known_names = df["short_name"].dropna().tolist()
+# Pre-compute known player names for the intent parser.
+# Higher-rated players come first so fuzzy ties prefer likely user intent.
+known_names = (
+    df.sort_values("overall", ascending=False)["short_name"]
+    .dropna()
+    .drop_duplicates()
+    .tolist()
+)
 
 # ── Sidebar ───────────────────────────────────────────────────────────────────
 
 with st.sidebar:
-    st.title("⚽ FIFA 23 Assistant")
+    st.title("⚽ FIFA Assistant")
     st.markdown(f"**{len(df):,} players** loaded")
     st.markdown("---")
     st.markdown("**Example questions**")
     examples = [
         "Show me the top 10 players by overall rating",
         "Find the best young players under 23",
-        "Compare Messi and Ronaldo",
         "Best strikers with pace above 85",
         "Which teams have the highest average player rating?",
         "Give me a short analysis of the best value players",
@@ -60,7 +65,7 @@ with st.sidebar:
         "Who are the best defenders with physical above 80?",
     ]
     for ex in examples:
-        if st.button(ex, use_container_width=True):
+        if st.button(ex, width="stretch"):
             st.session_state["pending_question"] = ex
 
     st.markdown("---")
@@ -107,12 +112,23 @@ for entry in st.session_state["history"]:
             rtype = result.get("type")
 
             # ── Message / heading ────────────────────────────────────────────
-            if result.get("message"):
+            if result.get("message") and rtype != "error":
                 st.markdown(result["message"])
 
             # ── Error ────────────────────────────────────────────────────────
             if rtype == "error":
                 st.warning(result["message"])
+
+            # Player profile
+            elif rtype == "profile":
+                data = result.get("data")
+                if data is not None and not data.empty:
+                    with st.expander("View as table"):
+                        st.dataframe(
+                            data,
+                            width="stretch",
+                            hide_index=True,
+                        )
 
             # ── Table ────────────────────────────────────────────────────────
             elif rtype == "table":
@@ -120,7 +136,7 @@ for entry in st.session_state["history"]:
                 if data is not None and not data.empty:
                     st.dataframe(
                         data,
-                        use_container_width=True,
+                        width="stretch",
                         hide_index=True,
                     )
                 else:
@@ -143,7 +159,7 @@ for entry in st.session_state["history"]:
                         return styles
 
                     styled = data.style.apply(highlight_winner, axis=1)
-                    st.dataframe(styled, use_container_width=True, hide_index=True)
+                    st.dataframe(styled, width="stretch", hide_index=True)
 
             # ── Value analysis (two tables + summary) ────────────────────────
             elif rtype == "value":
@@ -153,12 +169,12 @@ for entry in st.session_state["history"]:
                     st.markdown("#### 💰 Best value players (OVR per €1M)")
                     bv = result.get("best_value")
                     if bv is not None and not bv.empty:
-                        st.dataframe(bv, use_container_width=True, hide_index=True)
+                        st.dataframe(bv, width="stretch", hide_index=True)
                 with col2:
                     st.markdown("#### 🌱 Highest growth potential (U24)")
                     bg = result.get("best_growth")
                     if bg is not None and not bg.empty:
-                        st.dataframe(bg, use_container_width=True, hide_index=True)
+                        st.dataframe(bg, width="stretch", hide_index=True)
 
 # ── Empty state ───────────────────────────────────────────────────────────────
 
